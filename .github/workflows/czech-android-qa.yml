@@ -1,0 +1,225 @@
+name: Czech Android QA
+
+on:
+  push:
+    branches: [qa/czech-android]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: czech-android-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    name: Czech source checks (Node 22)
+    if: github.repository == 'johnnyy775/resonus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - name: Configure LF checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Show Node and locale
+        run: |
+          node -p 'JSON.stringify({ node: process.version, locale: Intl.Collator().resolvedOptions().locale })'
+          pnpm --version
+          locale charmap
+      - run: pnpm install --frozen-lockfile
+      - name: Run repository checks and record each exit code
+        run: |
+          failed=0
+          printf '| Check | Exit code |\n| --- | ---: |\n' >> "$GITHUB_STEP_SUMMARY"
+          check() {
+            local status=0
+            echo "::group::$*"
+            "$@" || status=$?
+            printf 'Exit code for %s: %s\n' "$*" "$status"
+            echo '::endgroup::'
+            printf "| \`%s\` | %s |\n" "$*" "$status" >> "$GITHUB_STEP_SUMMARY"
+            if ((status != 0)); then
+              echo "::error::$* exited with status $status"
+              failed=1
+            fi
+          }
+          check pnpm i18n:status cs
+          check pnpm i18n:check
+          check pnpm typecheck
+          check pnpm lint
+          check pnpm test
+          check git diff --check
+          exit "$failed"
+
+  apk:
+    name: Standalone Android ARM64 APK
+    if: github.repository == 'johnnyy775/resonus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      QA_APP_ID: com.juananzzz.resonus.csqa
+      QA_APP_NAME: Resonus CS QA
+      QA_SCHEME: resonus-csqa
+      QA_ABI: arm64-v8a
+      ANDROID_BUILD_TOOLS: 36.0.0
+      EXPO_NO_DOTENV: '1'
+      EXPO_PUBLIC_COMMIT: ${{ github.sha }}
+      EXPO_PUBLIC_DISTRIBUTION: csqa
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: pnpm install --frozen-lockfile
+      - name: Prepare temporary Android identity
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const { QA_APP_ID, QA_APP_NAME, QA_SCHEME } = process.env;
+          const config = JSON.parse(fs.readFileSync('app.json', 'utf8'));
+          assert.equal(config.expo.android.package, 'com.juananzzz.resonus');
+          const oldScheme = config.expo.scheme;
+          assert.equal(oldScheme, 'resonus');
+
+          config.expo.name = QA_APP_NAME;
+          config.expo.scheme = QA_SCHEME;
+          config.expo.android.package = QA_APP_ID;
+          config.expo.android.blockedPermissions = [
+            ...new Set([
+              ...(config.expo.android.blockedPermissions ?? []),
+              'android.permission.REQUEST_INSTALL_PACKAGES',
+            ]),
+          ];
+          fs.writeFileSync('app.json', `${JSON.stringify(config, null, 2)}\n`);
+
+          // Keep the launcher shortcuts and their router handler on the QA scheme.
+          for (const file of ['src/lib/homeWidget.ts', 'src/app/+native-intent.ts']) {
+            const source = fs.readFileSync(file, 'utf8');
+            assert(source.includes(`${oldScheme}://`), `Review the link handling in ${file}`);
+            fs.writeFileSync(file, source.replaceAll(`${oldScheme}://`, `${QA_SCHEME}://`));
+          }
+
+          // Both update entry points use this flag. The distribution stays signed.
+          const distribution = 'src/lib/distribution.ts';
+          const source = fs.readFileSync(distribution, 'utf8');
+          const current = "export const SELF_UPDATES = DISTRIBUTION === 'github';";
+          assert(source.includes(current), 'Review the self-update gate');
+          fs.writeFileSync(distribution, source.replace(current, 'export const SELF_UPDATES = false;'));
+          NODE
+      - name: Expo prebuild (Android)
+        run: |
+          pnpm exec expo prebuild --clean -p android --no-install
+          git diff --exit-code -- pnpm-lock.yaml
+      - name: Ensure Android SDK components
+        run: |
+          # Native toolchain used by the upstream Release APK workflow.
+          packages=('platforms;android-36' "build-tools;$ANDROID_BUILD_TOOLS"
+                    'ndk;27.1.12297006' 'cmake;3.22.1')
+          missing=()
+          for package in "${packages[@]}"; do
+            [[ -f "$ANDROID_HOME/${package/;/\/}/source.properties" ]] || missing+=("$package")
+          done
+          if ((${#missing[@]})); then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${missing[@]}"
+          fi
+          printf 'Android SDK: %s\n' "${packages[*]}"
+          df -h "$GITHUB_WORKSPACE"
+      - name: Assemble debug-signed release
+        working-directory: android
+        run: |
+          unset RESONUS_KEYSTORE_FILE RESONUS_KEYSTORE_PASSWORD RESONUS_KEY_ALIAS RESONUS_KEY_PASSWORD
+          grep -Fq "? null : signingConfigs.debug" app/build.gradle
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon -PreactNativeArchitectures="$QA_ABI"
+      - name: Verify the APK and write checksum
+        run: |
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          badging=$("$tools/aapt2" dump badging "$apk")
+          grep -Fx "application-label:'$QA_APP_NAME'" <<< "$badging"
+          manifest="$RUNNER_TEMP/czech-android-apk-manifest.xml"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$manifest"
+
+          python3 - "$apk" "$manifest" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from zipfile import ZipFile
+
+          android = '{http://schemas.android.com/apk/res/android}'
+          app_id, scheme, abi = (os.environ[key] for key in ('QA_APP_ID', 'QA_SCHEME', 'QA_ABI'))
+          manifest = ET.parse(sys.argv[2]).getroot()
+          assert manifest.get('package') == 'com.juananzzz.resonus.csqa', (
+              f'Unexpected APK ID: {manifest.get("package")}'
+          )
+          assert not manifest.get(android + 'sharedUserId'), 'APK has a shared user ID'
+          app = manifest.find('application')
+          assert app is not None and app.get(android + 'debuggable') != 'true', 'Expected a release APK'
+          assert app.get(android + 'localeConfig'), 'APK manifest has no localeConfig'
+          schemes = {entry.get(android + 'scheme') for entry in app.findall('.//intent-filter/data')}
+          assert scheme in schemes and not schemes.intersection({'resonus', 'com.juananzzz.resonus'}), schemes
+          authorities = {entry.get(android + 'authorities') for entry in app.findall('provider')}
+          assert {f'{app_id}.apkprovider', f'{app_id}.carart'} <= authorities, authorities
+          permissions = {entry.get(android + 'name') for entry in manifest
+                         if entry.tag.startswith('uses-permission')}
+          assert 'android.permission.REQUEST_INSTALL_PACKAGES' not in permissions, 'APK can request installs'
+
+          locales = ET.parse('android/app/src/main/res/xml/locales_config.xml').getroot()
+          assert any(locale.get(android + 'name') == 'cs' for locale in locales), 'Czech locale is missing'
+          with ZipFile(sys.argv[1]) as archive:
+              assert archive.getinfo('assets/index.android.bundle').file_size > 0, 'JS bundle is empty'
+              abis = {entry.filename.split('/')[1] for entry in archive.infolist()
+                      if entry.filename.startswith('lib/') and entry.filename.endswith('.so') and entry.file_size}
+              assert abis == {abi}, f'Unexpected native ABIs: {abis}'
+          print(f'APK verified: {app_id}, {abi}, Czech locale, bundled JavaScript')
+          PY
+
+          commit=$(git rev-parse HEAD)
+          test "$commit" = "$GITHUB_SHA"
+          name="resonus-csqa-arm64-$commit.apk"
+          mkdir -p qa-artifacts
+          cp "$apk" "qa-artifacts/$name"
+          cd qa-artifacts
+          printf '%s\n' "$commit" | tee commit.txt
+          sha256sum "$name" | tee "$name.sha256"
+      - name: Upload QA APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: resonus-csqa-arm64-${{ github.sha }}
+          path: |
+            qa-artifacts/resonus-csqa-arm64-${{ github.sha }}.apk
+            qa-artifacts/resonus-csqa-arm64-${{ github.sha }}.apk.sha256
+            qa-artifacts/commit.txt
+          if-no-files-found: error
+          retention-days: 7
